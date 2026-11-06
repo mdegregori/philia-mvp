@@ -1006,6 +1006,10 @@ defer store.Close()
 				fmt.Println("❌ ERRORE: I fondi non sono tornati correttamente. Controllare la logica di sblocco.")
 			}
 
+case "debug-clo":
+    fmt.Println("🧪 Esecuzione test empirico CLO in corso...")
+    engine.DebugForceConflict()
+
 				case "debug-simulate-p2p":
 			fmt.Println("\n🔄 SIMULAZIONE RISOLUZIONE ORFANI P2P (Consegna Fuori Ordine)...")
 			

@@ -30,6 +30,7 @@ type Engine struct {
 	ackReceipts    map[string][]Event      // Mappa: OriginalMsgID -> Lista di ACK ricevuti
 	agreements     map[string][]Event
 	mu             sync.RWMutex
+	eventTimestamps map[string][]int64 // Rate limiting: lista di timestamp degli ultimi eventi per sender
 }
 
 // --- COSTRUZIONE ---
@@ -50,6 +51,7 @@ func NewEngine(store *Store) *Engine {
 		ackReceipts:    make(map[string][]Event),
 		agreements:     make(map[string][]Event),
 		x25519Registry: make(map[string][]byte),
+		eventTimestamps: make(map[string][]int64),
 	}
 
         engine.loadGenesisIDs()
@@ -101,6 +103,26 @@ func (e *Engine) loadGenesisIDs() {
 
 func (e *Engine) ProcessEvent(ev Event) error {
 	e.mu.Lock()
+	// --- ANTI-SPAM: RATE LIMITING (Finestra scorrevole di 60 secondi) ---
+	now := time.Now().Unix()
+	e.eventTimestamps[ev.Sender] = append(e.eventTimestamps[ev.Sender], now)
+	
+	// Filtra mantenendo solo i timestamp degli ultimi 60 secondi
+	cutoff := now - 60
+	var recent []int64
+	for _, t := range e.eventTimestamps[ev.Sender] {
+		if t > cutoff {
+			recent = append(recent, t)
+		}
+	}
+	e.eventTimestamps[ev.Sender] = recent
+
+	// Limite rigoroso: max 10 eventi al minuto per identità
+	// (Soglia configurabile, 10 è un buon punto di partenza per testare il blocco)
+	if len(recent) > 10 {
+		return fmt.Errorf("RATE_LIMIT_EXCEEDED: troppi eventi (%d/minuto) da %s. Attendi o riduci la frequenza", len(recent), ev.Sender[:8])
+	}
+	// --------------------------------------------------------------------
 	defer e.mu.Unlock()
 
 	// 1. Validazione strutturale
@@ -1121,4 +1143,41 @@ func (e *Engine) GetAdaptiveParentRefs() []string {
 	}
 
 	return refs
+}
+
+// DebugForceConflict simula un tentativo di double-spending con stesso nonce
+// per verificare empiricamente il funzionamento del CLO (Causal Lexicographic Ordering)
+func (e *Engine) DebugForceConflict() {
+	// evA ha un ID (hash) che inizia con 'z' (lessicograficamente maggiore)
+	evA := Event{
+		ID:     "z9f8e7d6c5b4a3...hash_maggiore",
+		Nonce:  42, // Stesso nonce
+		Sender: "alice_test",
+		Type:   "PAYMENT",
+		Amount: 100,
+	}
+
+	// evB ha un ID (hash) che inizia con 'a' (lessicograficamente minore)
+	evB := Event{
+		ID:     "a1b2c3d4e5f6g7...hash_minore",
+		Nonce:  42, // Stesso nonce
+		Sender: "alice_test",
+		Type:   "PAYMENT",
+		Amount: 100,
+	}
+
+	// Il motore risolve il conflitto
+	winner := e.resolveConflict(evA, evB)
+	
+	// Determina chi ha perso
+	loserID := evA.ID
+	if winner.ID == evA.ID {
+		loserID = evB.ID
+	}
+
+	fmt.Printf("\n🧪 === TEST EMPIRICO CONFLITTO CLO ===\n")
+	fmt.Printf("Evento A: ID=%s, Nonce=%d\n", evA.ID, evA.Nonce)
+	fmt.Printf("Evento B: ID=%s, Nonce=%d\n", evB.ID, evB.Nonce)
+	fmt.Printf("⚔️ CLO: vince evento %s (hash minore), rigettato %s\n", winner.ID, loserID)
+	fmt.Printf("========================================\n\n")
 }
