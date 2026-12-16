@@ -7,9 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+        "io"
 	"sync"
 	"time"
         "os"
+	"compress/gzip"
+	"path/filepath"
 )
 
 // --- STRUTTURA ENGINE ---
@@ -103,6 +106,7 @@ func (e *Engine) loadGenesisIDs() {
 
 func (e *Engine) ProcessEvent(ev Event) error {
 	e.mu.Lock()
+        defer e.mu.Unlock()
 	// --- ANTI-SPAM: RATE LIMITING (Finestra scorrevole di 60 secondi) ---
 	now := time.Now().Unix()
 	e.eventTimestamps[ev.Sender] = append(e.eventTimestamps[ev.Sender], now)
@@ -123,7 +127,7 @@ func (e *Engine) ProcessEvent(ev Event) error {
 		return fmt.Errorf("RATE_LIMIT_EXCEEDED: troppi eventi (%d/minuto) da %s. Attendi o riduci la frequenza", len(recent), ev.Sender[:8])
 	}
 	// --------------------------------------------------------------------
-	defer e.mu.Unlock()
+	
 
 	// 1. Validazione strutturale
 	if err := ev.ValidateBasic(); err != nil {
@@ -611,6 +615,7 @@ func (e *Engine) validateNonce(ev Event) error {
 
 func (e *Engine) CheckExpiredPayments() {
 	now := time.Now().UnixNano()
+
 	for i := range e.eventLog {
 		ev := &e.eventLog[i]
 		if ev.Type != PAYMENT {
@@ -619,6 +624,7 @@ func (e *Engine) CheckExpiredPayments() {
 		if ev.Status != "PENDING" {
 			continue
 		}
+
 		if ev.ExpiresAt > 0 && now > ev.ExpiresAt {
 			e.reserved[ev.Sender] -= ev.Amount
 			ev.Status = "EXPIRED"
@@ -632,6 +638,90 @@ func (e *Engine) CheckExpiredPayments() {
 				ev.ID[:8], ev.Amount, ev.Sender[:8])
 		}
 	}
+}
+
+// ProposeCancel genera un evento CANCEL per un pagamento bloccato.
+// Il CANCEL richiede la firma del beneficiario per essere valido.
+func (e *Engine) ProposeCancel(payment *Event) {
+	// Crea l'evento CANCEL
+	cancelEvent := Event{
+		ID:        fmt.Sprintf("cancel_%s_%d", payment.ID[:8], time.Now().UnixNano()),
+		Type:      "CANCEL",
+		Sender:    payment.Sender,
+		Recipient: payment.Recipient,
+		Amount:    payment.Amount,
+		Timestamp: time.Now().Unix(),
+		Memo:      fmt.Sprintf("CANCEL per PAYMENT %s bloccato da %d giorni", payment.ID[:8], T_LOCK_DAYS),
+		ParentHash: payment.ID,
+		Status:    "PROPOSED",
+		ExpiresAt: time.Now().Unix() + (T_CANCEL_HOURS * 60 * 60), // Scade tra 48 ore
+	}
+
+	// Aggiungi al log
+	e.eventLog = append(e.eventLog, cancelEvent)
+	
+	// Persisti su disco
+	if err := e.store.AppendEvent(cancelEvent); err != nil {
+		fmt.Printf("❌ Errore salvataggio CANCEL: %v\n", err)
+		return
+	}
+
+	fmt.Printf("📝 CANCEL %s proposto per PAYMENT %s. In attesa di firma beneficiario entro %d ore.\n",
+		cancelEvent.ID[:8], payment.ID[:8], T_CANCEL_HOURS)
+}
+
+// CheckExpiredCancels controlla se ci sono CANCEL scaduti senza firma del beneficiario.
+// Se sì, segnala la transazione come "bloccata" (Caso Limbo).
+func (e *Engine) CheckExpiredCancels() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	now := time.Now().Unix()
+
+	for i := range e.eventLog {
+		ev := &e.eventLog[i]
+		
+		// Controlla solo CANCEL in stato PROPOSED
+		if ev.Type != "CANCEL" || ev.Status != "PROPOSED" {
+			continue
+		}
+
+		// Se il CANCEL è scaduto
+		if ev.ExpiresAt > 0 && now > ev.ExpiresAt {
+			fmt.Printf("⚠️ CANCEL %s scaduto senza firma. Transazione bloccata (Caso Limbo).\n", 
+				ev.ID[:8])
+			
+			// Marca il CANCEL come scaduto
+			ev.Status = "EXPIRED"
+			
+			// Persisti lo stato aggiornato
+			if err := e.store.AppendEvent(*ev); err != nil {
+				fmt.Printf("❌ Errore salvataggio stato CANCEL EXPIRED: %v\n", err)
+			}
+
+			// Segnala che serve intervento manuale
+			fmt.Printf("🚨 INTERVENTO MANUALE RICHIESTO: Transazione %s bloccata. Operatore del pilota deve intervenire.\n",
+				ev.ParentHash[:8])
+		}
+	}
+}
+
+// PerformPeriodicChecks esegue tutti i controlli periodici:
+// - Pagamenti scaduti (TTL)
+// - Pagamenti bloccati (proponi CANCEL)
+// - CANCEL scaduti (Caso Limbo)
+func (e *Engine) PerformPeriodicChecks() {
+	fmt.Println("🔍 Esecuzione controlli periodici...")
+	
+	// Controlla pagamenti scaduti (funzione esistente)
+	e.CheckExpiredPayments()
+	
+	// Controlla pagamenti bloccati (nuovo
+           e.CheckExpiredPayments()	
+	// Controlla CANCEL scaduti (nuovo)
+	e.CheckExpiredCancels()
+	
+	fmt.Println("✅ Controlli periodici completati.")
 }
 
 // --- REPUTAZIONE ---
@@ -1180,4 +1270,265 @@ func (e *Engine) DebugForceConflict() {
 	fmt.Printf("Evento B: ID=%s, Nonce=%d\n", evB.ID, evB.Nonce)
 	fmt.Printf("⚔️ CLO: vince evento %s (hash minore), rigettato %s\n", winner.ID, loserID)
 	fmt.Printf("========================================\n\n")
+}
+
+// ============================================================================
+// PRUNING E ARCHIVIAZIONE (Adattato a engine.eventLog)
+// ============================================================================
+
+const (
+	PRUNE_DEPTH = 1000 // Eventi da preservare oltre il frontier
+	T_LOCK_DAYS   = 0   // Temporaneo per testare il CANCEL immediato
+	T_CANCEL_HOURS = 48 // Ore di attesa per la firma del CANCEL
+)
+
+// Whitelist: eventi che NON devono mai essere prunati (catena probatoria)
+// NOTA: In Go le mappe devono essere dichiarate come 'var', non 'const'
+var NON_PRUNABLE_TYPES = map[string]bool{
+	"PAYMENT":      true,
+	"AGREEMENT":    true,
+	"SETTLE":       true,
+	"ALERT":        true,
+	"GENESIS":      true,
+	"KEY_ANNOUNCE": true,
+}
+
+// Eventi prunabili aggressivamente
+var AGGRESSIVELY_PRUNABLE_TYPES = map[string]bool{
+	"MESSAGE":     true,
+	"ROOM_CREATE": true,
+}
+
+// PerformPruning elimina definitivamente gli eventi prunabili (MESSAGE, ROOM_CREATE)
+// più vecchi di PRUNE_DEPTH sia dalla memoria che dal disco (BadgerDB).
+func (engine *Engine) PerformPruning() error {
+	engine.mu.Lock()
+	defer engine.mu.Unlock()
+
+	currentHeight := len(engine.eventLog)
+	if currentHeight <= PRUNE_DEPTH {
+		return nil // Nulla da potare
+	}
+	cutoffHeight := currentHeight - PRUNE_DEPTH
+
+	var filteredLog []Event
+	var idsToDelete []string // <-- NUOVO: raccoglie gli ID da cancellare dal disco
+	filteredLog = make([]Event, 0, currentHeight)
+
+	for i, ev := range engine.eventLog {
+		if i >= cutoffHeight {
+			// Mantieni tutti gli eventi recenti
+			filteredLog = append(filteredLog, ev)
+		} else {
+			// Per gli eventi vecchi, scarta solo se sono aggressivamente prunabili
+			if !AGGRESSIVELY_PRUNABLE_TYPES[ev.Type] {
+				filteredLog = append(filteredLog, ev)
+			} else {
+				// <-- NUOVO: segniamo questo evento per la cancellazione dal disco
+				idsToDelete = append(idsToDelete, ev.ID)
+			}
+		}
+	}
+
+	// <-- NUOVO: Se ci sono eventi da eliminare, chiediamo allo Store di farlo sul disco
+	if len(idsToDelete) > 0 {
+		err := engine.store.PruneEvents(idsToDelete)
+		if err != nil {
+			return fmt.Errorf("errore durante l'eliminazione dal disco: %w", err)
+		}
+	}
+
+	engine.eventLog = filteredLog
+	fmt.Printf("✅ Pruning completato: eliminati %d eventi dalla memoria e dal disco. Log ridotto a %d eventi\n", len(idsToDelete), len(engine.eventLog))
+	return nil
+}
+
+// ArchiveEvents comprime gli eventi e calcola il loro hash SHA-256 per garantirne l'integrità.
+func (engine *Engine) ArchiveEvents(events []Event) error {
+	// 1. Crea la directory di archivio locale se non esiste
+	archiveDir := "pep_archive"
+	if err := os.MkdirAll(archiveDir, 0755); err != nil {
+		return fmt.Errorf("impossibile creare la directory di archivio: %w", err)
+	}
+
+	// 2. Struttura per il manifest di integrità
+	type ManifestEntry struct {
+		EventID string `json:"event_id"`
+		Hash    string `json:"sha256_hash"`
+	}
+	var manifest []ManifestEntry
+
+	for _, ev := range events {
+		// a. Serializza l'evento in JSON
+		data, err := json.Marshal(ev)
+		if err != nil {
+			return fmt.Errorf("errore serializzazione evento %s: %w", ev.ID, err)
+		}
+
+		// b. Calcola l'hash SHA-256 dei dati originali (l'impronta digitale)
+		hashBytes := sha256.Sum256(data)
+		hashStr := hex.EncodeToString(hashBytes[:])
+
+		// c. Comprimi i dati con gzip e salvali su disco
+		filePath := filepath.Join(archiveDir, ev.ID+".gz")
+		file, err := os.Create(filePath)
+		if err != nil {
+			return fmt.Errorf("errore creazione file archivio %s: %w", filePath, err)
+		}
+
+		gzWriter := gzip.NewWriter(file)
+		if _, err := gzWriter.Write(data); err != nil {
+			file.Close()
+			return fmt.Errorf("errore compressione evento %s: %w", ev.ID, err)
+		}
+		if err := gzWriter.Close(); err != nil {
+			file.Close()
+			return fmt.Errorf("errore chiusura gzip evento %s: %w", ev.ID, err)
+		}
+		file.Close()
+
+		// d. Aggiungi la coppia (ID, Hash) al manifest
+		manifest = append(manifest, ManifestEntry{
+			EventID: ev.ID,
+			Hash:    hashStr,
+		})
+	}
+
+	// 3. Salva il manifest aggiornato su disco
+	manifestPath := filepath.Join(archiveDir, "manifest.json")
+	manifestData, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return fmt.Errorf("errore serializzazione manifest: %w", err)
+	}
+
+	if err := os.WriteFile(manifestPath, manifestData, 0644); err != nil {
+		return fmt.Errorf("errore salvataggio manifest: %w", err)
+	}
+
+	fmt.Printf("✅ Archiviazione completata: %d eventi compressi e protetti da hash SHA-256.\n", len(events))
+	return nil
+}
+
+// PerformArchiving migra gli eventi non prunabili (catena probatoria) più vecchi
+// di 2*PRUNE_DEPTH dal log principale a un archivio locale compresso.
+func (engine *Engine) PerformArchiving() error {
+	engine.mu.Lock()
+	defer engine.mu.Unlock()
+
+	currentHeight := len(engine.eventLog)
+	archiveCutoff := currentHeight - (2 * PRUNE_DEPTH)
+	
+	if archiveCutoff <= 0 {
+		return nil // Nulla da archiviare
+	}
+
+	var eventsToArchive []Event
+	var filteredLog []Event
+	filteredLog = make([]Event, 0, currentHeight)
+
+	for i, ev := range engine.eventLog {
+		if i < archiveCutoff && NON_PRUNABLE_TYPES[ev.Type] {
+			eventsToArchive = append(eventsToArchive, ev)
+		} else {
+			filteredLog = append(filteredLog, ev)
+		}
+	}
+
+	if len(eventsToArchive) == 0 {
+		return nil
+	}
+
+	// Tenta di archiviare. Se fallisce, il fallback conservativo mantiene gli eventi nel log.
+	err := engine.ArchiveEvents(eventsToArchive)
+	if err != nil {
+		fmt.Printf("⚠️ Archiviazione fallita: %v. Eventi mantenuti nel log principale (fallback conservativo).\n", err)
+		return err
+	}
+
+	engine.eventLog = filteredLog
+	fmt.Printf("✅ Archiviazione completata: migrati %d eventi. Log ridotto a %d eventi.\n", len(eventsToArchive), len(engine.eventLog))
+	return nil
+}
+
+// PerformMaintenance esegue sia il pruning che l'archiviazione in sequenza.
+func (engine *Engine) PerformMaintenance() error {
+	if err := engine.PerformPruning(); err != nil {
+		return fmt.Errorf("pruning fallito: %w", err)
+	}
+	if err := engine.PerformArchiving(); err != nil {
+		return fmt.Errorf("archiviazione fallita: %w", err)
+	}
+	return nil
+}
+
+// GetArchivedEvent recupera un evento specifico dall'archivio compresso,
+// ne verifica l'integrità tramite il manifest SHA-256 e lo restituisce.
+func (e *Engine) GetArchivedEvent(eventID string) (Event, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	archiveDir := "pep_archive"
+	manifestPath := filepath.Join(archiveDir, "manifest.json")
+
+	// 1. Leggi il manifest per trovare l'hash atteso
+	manifestData, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return Event{}, fmt.Errorf("manifest non trovato: %w", err)
+	}
+
+	type ManifestEntry struct {
+		EventID string `json:"event_id"`
+		Hash    string `json:"sha256_hash"`
+	}
+	var manifest []ManifestEntry
+	if err := json.Unmarshal(manifestData, &manifest); err != nil {
+		return Event{}, fmt.Errorf("errore parsing manifest: %w", err)
+	}
+
+	var expectedHash string
+	for _, entry := range manifest {
+		if entry.EventID == eventID {
+			expectedHash = entry.Hash
+			break
+		}
+	}
+
+	if expectedHash == "" {
+		return Event{}, fmt.Errorf("evento %s non presente nell'archivio", eventID)
+	}
+
+	// 2. Leggi e decomprimi il file dell'evento
+	filePath := filepath.Join(archiveDir, eventID+".gz")
+	file, err := os.Open(filePath)
+	if err != nil {
+		return Event{}, fmt.Errorf("impossibile aprire file archivio: %w", err)
+	}
+	defer file.Close()
+
+	gzReader, err := gzip.NewReader(file)
+	if err != nil {
+		return Event{}, fmt.Errorf("errore decompressione gzip: %w", err)
+	}
+	defer gzReader.Close()
+
+	decompressedData, err := io.ReadAll(gzReader)
+	if err != nil {
+		return Event{}, fmt.Errorf("errore lettura dati decompressi: %w", err)
+	}
+
+	// 3. Verifica l'integrità (SHA-256)
+	actualHashBytes := sha256.Sum256(decompressedData)
+	actualHash := hex.EncodeToString(actualHashBytes[:])
+
+	if actualHash != expectedHash {
+		return Event{}, fmt.Errorf("INTEGRITÀ COMPROMESSA: hash mismatch per evento %s", eventID)
+	}
+
+	// 4. Deserializza e restituisci l'evento
+	var ev Event
+	if err := json.Unmarshal(decompressedData, &ev); err != nil {
+		return Event{}, fmt.Errorf("errore parsing evento archiviato: %w", err)
+	}
+
+	return ev, nil
 }

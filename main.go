@@ -276,19 +276,25 @@ defer store.Close()
 				continue
 			}
 
-			priv, myID := getOrCreateKey(currentUserIdentity)
-			parent := engine.GetLastHash()
-			nonce := getNextNonce(myID)
-			ttlSeconds := int64(604800)
+					priv, myID := getOrCreateKey(currentUserIdentity)
+		parent := engine.GetLastHash()
+		nonce := getNextNonce(myID)
+		
+		// ✅ PRODUZIONE: 7 giorni di blocco in secondi (7 * 24 * 60 * 60 = 604800)
+		ttlSeconds := int64(604800)
 
-			ev := NewEvent(PAYMENT, parent, engine.GetAdaptiveParentRefs(), myID, destID, amount, time.Now().UnixNano(), nonce, ttlSeconds, memo)
-			ev.Sign(priv)
-			if err := engine.ProcessEvent(ev); err != nil {
-				fmt.Printf("Errore invio: %v\n", err)
-			} else {
-				fmt.Printf("Pagamento PRENOTATO: %d Philia inviati a %s...\n", amount, destID[:8])
-				fmt.Printf("   TTL: 7 giorni | Nonce: %d\n", nonce)
-			}
+		ev := NewEvent(PAYMENT, parent, engine.GetAdaptiveParentRefs(), myID, destID, amount, time.Now().UnixNano(), nonce, ttlSeconds, memo)
+		
+		// (Rimosso il workaround di test "if ttlSeconds == 0")
+		
+		ev.Sign(priv)
+		if err := engine.ProcessEvent(ev); err != nil {
+			fmt.Printf("Errore invio: %v\n", err)
+		} else {
+			fmt.Printf("Pagamento PRENOTATO: %d Philia inviati a %s...\n", amount, destID[:8])
+			fmt.Printf("   TTL: 7 giorni | Nonce: %d\n", nonce)
+		}
+			
 		case "settle":
 			if currentUserIdentity == "" {
 				fmt.Println("Identita non caricata.")
