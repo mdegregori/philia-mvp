@@ -190,3 +190,22 @@ func (s *Store) AppendEvents(events []Event) error {
 		return nil
 	})
 }
+
+// PruneEvents elimina una lista di eventi dal database BadgerDB in un'unica transazione batch.
+// Questo è molto più efficiente che chiamare DeleteEvent per ogni singolo evento.
+func (s *Store) PruneEvents(eventIDs []string) error {
+	if len(eventIDs) == 0 {
+		return nil
+	}
+	
+	return s.db.Update(func(txn *badger.Txn) error {
+		for _, id := range eventIDs {
+			key := []byte("evt:" + id)
+			err := txn.Delete(key)
+			if err != nil {
+				return fmt.Errorf("errore eliminazione evento %s: %w", id, err)
+		}
+		}
+		return nil
+	})
+}

@@ -355,18 +355,44 @@ func (e *Engine) applyEventInternal(ev Event) error {
 		ev.Status = "PENDING"
 		fmt.Printf("PAYMENT: Prenotati %d da %s (TTL: %ds)\n", ev.Amount, ev.Sender[:8], ev.TTLSeconds)
 
-	case SETTLE:
-		if e.reserved[ev.Sender] < ev.Amount {
-			return errors.New("partita prenotata insufficiente")
-		}
-		e.reserved[ev.Sender] -= ev.Amount
-		e.balances[ev.Sender] -= ev.Amount
-		e.balances[ev.Recipient] += ev.Amount
-		
-		ev.Status = "SETTLED"
-		fmt.Printf("SETTLE: Trasferiti %d da %s a %s | Reputazione %s: +10\n",
-			ev.Amount, ev.Sender[:8], ev.Recipient[:8], ev.Recipient[:8])
+			case SETTLE:
+			// 1. Cerca il pagamento PENDING originale che corrisponde a questo regolamento
+			var originalPayment *Event
+			found := false
 
+			for i := range e.eventLog {
+				p := &e.eventLog[i]
+				if p.Type == PAYMENT && p.Status == "PENDING" {
+					// Nel comando settle: ev.Sender è chi conferma (Alice), ev.Recipient è il mittente originale (Marco)
+					// Cerchiamo un pagamento dove: Mittente = ev.Recipient, Destinatario = ev.Sender, Importo = ev.Amount
+					if p.Sender == ev.Recipient && p.Recipient == ev.Sender && p.Amount == ev.Amount {
+						originalPayment = p
+						found = true
+						break
+					}
+				}
+			}
+
+			if !found {
+				return errors.New("nessun pagamento PENDING trovato corrispondente a questo regolamento")
+			}
+
+			// 2. Sblocca i fondi dal mittente originale (Marco)
+			e.reserved[originalPayment.Sender] -= ev.Amount
+
+			// 3. Accreditare i fondi al destinatario (Alice)
+			e.balances[originalPayment.Recipient] += ev.Amount
+
+			// 4. Aggiorna lo stato del pagamento originale e salvalo nel database
+			originalPayment.Status = "SETTLED"
+			if err := e.store.AppendEvent(*originalPayment); err != nil {
+				return fmt.Errorf("errore salvataggio stato SETTLED pagamento originale: %v", err)
+			}
+
+			// 5. Aggiorna lo stato dell'evento SETTLE stesso
+			ev.Status = "SETTLED"
+			fmt.Printf("✅ SETTLE: Trasferiti %d Philia da %s a %s completato con successo.\n",
+				ev.Amount, originalPayment.Sender[:8], originalPayment.Recipient[:8])
 	case ROOM_CREATE:
 		var room Room
 		if err := json.Unmarshal([]byte(ev.Memo), &room); err != nil {
