@@ -102,16 +102,26 @@ func (e *Engine) loadGenesisIDs() {
 	}
 }
 
-// --- PROCESSAMENTO EVENTI ---
-
+// --- PROCESSAMENTO EVENTI (Refactored DAG-Native) ---
 func (e *Engine) ProcessEvent(ev Event) error {
 	e.mu.Lock()
-        defer e.mu.Unlock()
-	// --- ANTI-SPAM: RATE LIMITING (Finestra scorrevole di 60 secondi) ---
+	defer e.mu.Unlock()
+
+	// 1. Validazione strutturale (veloce, senza crittografia)
+	if err := ev.ValidateBasic(); err != nil {
+		return err
+	}
+
+	// 2. 🔥 FIX CRUCIALE: Verifica firma crittografica PRIMA di qualsiasi controllo di identità
+	// Questo previene attacchi DoS/Spoofing sul rate limiting.
+	if err := ev.Verify(); err != nil {
+		return fmt.Errorf("firma non valida: %v", err)
+	}
+
+	// 3. ANTI-SPAM: RATE LIMITING (Ora sicuro, perché ev.Sender è verificato)
 	now := time.Now().Unix()
 	e.eventTimestamps[ev.Sender] = append(e.eventTimestamps[ev.Sender], now)
 	
-	// Filtra mantenendo solo i timestamp degli ultimi 60 secondi
 	cutoff := now - 60
 	var recent []int64
 	for _, t := range e.eventTimestamps[ev.Sender] {
@@ -121,36 +131,22 @@ func (e *Engine) ProcessEvent(ev Event) error {
 	}
 	e.eventTimestamps[ev.Sender] = recent
 
-	// Limite rigoroso: max 10 eventi al minuto per identità
-	// (Soglia configurabile, 10 è un buon punto di partenza per testare il blocco)
 	if len(recent) > 10 {
-		return fmt.Errorf("RATE_LIMIT_EXCEEDED: troppi eventi (%d/minuto) da %s. Attendi o riduci la frequenza", len(recent), ev.Sender[:8])
+		return fmt.Errorf("RATE_LIMIT_EXCEEDED: troppi eventi (%d/minuto) da %s", len(recent), ev.Sender[:8])
 	}
-	// --------------------------------------------------------------------
-	
 
-	// 1. Validazione strutturale
-	if err := ev.ValidateBasic(); err != nil {
+	// 4. 🔥 FIX CRUCIALE: Anti-replay PERMISSIVO per il DAG
+	// Non blocca i conflitti, permette al CLO di decidere.
+	if err := e.validateNonceBasic(ev); err != nil {
 		return err
 	}
 
-	// 2. Verifica firma crittografica (Ed25519)
-	if err := ev.Verify(); err != nil {
-		return fmt.Errorf("firma non valida: %v", err)
-	}
-
-	// 3. Anti-replay: verifica nonce monotono
-	if err := e.validateNonce(ev); err != nil {
-		return err
-	}
-
-	// 4. Idempotenza: skip duplicati
+	// 5. Idempotenza: skip duplicati
 	if e.HasEvent(ev.ID) {
 		return nil
 	}
 
-	// 5. Verifica causalità (parent exists)
-	// FIX: Permettiamo parent vuoto per GENESIS e KEY_ANNOUNCE (primi eventi)
+	// 6. Verifica causalità (parent exists)
 	if ev.Type != GENESIS && ev.Type != "KEY_ANNOUNCE" {
 		if !e.parentExists(ev.ParentHash) {
 			fmt.Printf("⏳ Evento %s è ORFANO (attesa genitore %s)\n", ev.ID[:8], ev.ParentHash[:8])
@@ -159,7 +155,7 @@ func (e *Engine) ProcessEvent(ev Event) error {
 		}
 	}
 
-	// 6. Registra la chiave pubblica X25519 se è un annuncio
+	// 7. Registra la chiave pubblica X25519 se è un annuncio
 	if ev.Type == "KEY_ANNOUNCE" {
 		keyBytes, err := hex.DecodeString(ev.Memo)
 		if err == nil {
@@ -167,53 +163,44 @@ func (e *Engine) ProcessEvent(ev Event) error {
 		}
 	}
 
-	// 7. Verifica double spend (se PAYMENT)
-	if ev.Type == PAYMENT {
-		e.checkDoubleSpend(ev)
+	// 8. 🔥 FIX CRUCIALE: Verifica double spend / CLO (per PAYMENT e altri eventi che consumano saldo)
+	// Questa funzione ora gestisce correttamente i conflitti basandosi su Sender + Nonce.
+	if err := e.checkDoubleSpend(ev); err != nil {
+		return err // Se il CLO rigetta questo evento, ci fermiamo qui.
 	}
-	// 7.5. Politica Economica: Validazione rigorosa degli INVITE
+
+	// 9. Politica Economica: Validazione rigorosa degli INVITE
 	if ev.Type == INVITE {
-		// A. Conta quanti inviti ha già fatto questo sender
 		inviteCount := 0
-		for _, e := range e.eventLog {
-			if e.Type == INVITE && e.Sender == ev.Sender {
+		for _, logEv := range e.eventLog {
+			if logEv.Type == INVITE && logEv.Sender == ev.Sender {
 				inviteCount++
 			}
 		}
-
-		// B. Calcola il limite massimo (max 5, o Score/20)
-		// Usiamo e.reputation[ev.Sender] per evitare chiamate a funzioni che potrebbero lockare
 		baseRep := e.reputation[ev.Sender]
 		maxAllowed := 5
 		if baseRep > 0 {
-			calc := (baseRep + 19) / 20 // Arrotondamento per eccesso
+			calc := (baseRep + 19) / 20
 			if calc > 5 {
 				maxAllowed = calc
 			}
 		}
-
 		if inviteCount >= maxAllowed {
-			return fmt.Errorf("politica violata: limite inviti raggiunto (%d/%d) per %s", inviteCount, maxAllowed, ev.Sender[:8])
+			return fmt.Errorf("politica violata: limite inviti raggiunto (%d/%d)", inviteCount, maxAllowed)
 		}
-
-		// C. Calcola il costo progressivo
 		var cost int64 = 1
 		if inviteCount >= 10 {
 			cost = 25
 		} else if inviteCount >= 5 {
 			cost = 5
 		}
-
-		// D. Verifica e brucia il saldo (atomico, siamo già sotto Lock)
 		if e.balances[ev.Sender] < cost {
-			return fmt.Errorf("politica violata: saldo insufficiente per fee invito (servono %d, hai %d)", cost, e.balances[ev.Sender])
+			return fmt.Errorf("politica violata: saldo insufficiente per fee invito")
 		}
-		
 		e.balances[ev.Sender] -= cost
-		fmt.Printf("🔥 [MOTORE] Fee invito di %d Philia bruciata da %s\n", cost, ev.Sender[:8])
 	}
 
-		// 7.6. Politica Economica: Validazione Anti-Spam Strict
+	// 10. Politica Economica: Validazione Anti-Spam Strict (PAYMENT / MESSAGE)
 	if ev.Type == PAYMENT || ev.Type == MESSAGE {
 		now := time.Now().UnixNano()
 		cutoff := now - (24 * 60 * 60 * 1e9)
@@ -223,38 +210,30 @@ func (e *Engine) ProcessEvent(ev Event) error {
 				count++
 			}
 		}
-
-		var limit int
-		if ev.Type == PAYMENT {
-			limit = 50
-		} else { // MESSAGE
+		limit := 50
+		if ev.Type == MESSAGE {
 			limit = 150
 		}
-
 		if count >= limit {
-			// RIFIUTO SECCO: L'evento non entra nel DAG.
-			// Nessun slashing all'invitante: penalizzare un tentativo bloccato 
-			// è un vettore di attacco Sybil (griefing) contro l'invitante.
-			// La responsabilità solidale si applica solo a violazioni *confermate* nel DAG.
-			return fmt.Errorf("politica violata: limite anti-spam raggiunto (%d/%d %s)", count, limit, ev.Type)
+			return fmt.Errorf("politica violata: limite anti-spam raggiunto (%d/%d)", count, limit)
 		}
 	}
 
-	// 8. Applica evento
+	// 11. Applica evento (Qui dentro o subito dopo aggiorneremo il Nonce in modo sicuro)
 	if err := e.applyEventInternal(ev); err != nil {
 		return err
 	}
 
-	// 9. Persisti (append-only)
+	// 12. Persisti (append-only)
 	if err := e.store.AppendEvent(ev); err != nil {
 		return fmt.Errorf("errore salvataggio: %w", err)
 	}
 
-	// 10. Aggiungi al log in memoria
+	// 13. Aggiungi al log in memoria
 	e.eventLog = append(e.eventLog, ev)
 
-       // 11. EFFETTTO A CASCATA: Controlla se questonuovo evento sblocca degli orfani
-       e.processOrphans()
+	// 14. EFFETTO A CASCATA: Controlla se questo nuovo evento sblocca degli orfani
+	e.processOrphans()
 
 	return nil
 }
@@ -297,7 +276,7 @@ func (e *Engine) processOrphans() {
 
 			// 2. Se tutti i genitori ci sono, promuovi l'orfano
 			if allParentsExist {
-				if err := e.validateNonce(ev); err != nil {
+				if err := e.validateNonceBasic(ev); err != nil {
 					fmt.Printf("⚠️ Orfano %s rigettato (nonce): %v\n", id[:8], err)
 					delete(e.orphanPool, id)
 					continue
@@ -327,17 +306,20 @@ func (e *Engine) processOrphans() {
 }
 
 // --- APPLICAZIONE EVENTI (CORE) ---
-
 func (e *Engine) applyEventInternal(ev Event) error {
-	// 🔒 COMMIT DEL NONCE: Avviene solo ora che l'evento è stato validato e sta per essere applicato.
-	// Questo risolve il bug per cui gli orfani venivano rigettati come "replay" al secondo tentativo.
-	e.nonces[ev.Sender] = ev.Nonce
+	
+	// 🔒 COMMIT DEL NONCE SICURO (DAG-Native)
+	// Aggiorniamo il contatore SOLO se questo evento ha un nonce più alto di quello registrato.
+	// Questo previene la "regressione del nonce" quando si sincronizzano eventi storici o fuori ordine.
+	if ev.Nonce > e.nonces[ev.Sender] {
+		e.nonces[ev.Sender] = ev.Nonce
+	}
 
+	// Switch pulito e unico per la gestione degli stati
 	switch ev.Type {
-			case GENESIS:
-			
-			e.balances[ev.Sender] += ev.Amount
-			
+	case GENESIS:
+		e.balances[ev.Sender] += ev.Amount
+
 	case "KEY_ANNOUNCE":
 		ev.Status = "CONFIRMED"
 
@@ -355,44 +337,37 @@ func (e *Engine) applyEventInternal(ev Event) error {
 		ev.Status = "PENDING"
 		fmt.Printf("PAYMENT: Prenotati %d da %s (TTL: %ds)\n", ev.Amount, ev.Sender[:8], ev.TTLSeconds)
 
-			case SETTLE:
-			// 1. Cerca il pagamento PENDING originale che corrisponde a questo regolamento
-			var originalPayment *Event
-			found := false
+	case SETTLE:
+		var originalPayment *Event
+		found := false
 
-			for i := range e.eventLog {
-				p := &e.eventLog[i]
-				if p.Type == PAYMENT && p.Status == "PENDING" {
-					// Nel comando settle: ev.Sender è chi conferma (Alice), ev.Recipient è il mittente originale (Marco)
-					// Cerchiamo un pagamento dove: Mittente = ev.Recipient, Destinatario = ev.Sender, Importo = ev.Amount
-					if p.Sender == ev.Recipient && p.Recipient == ev.Sender && p.Amount == ev.Amount {
-						originalPayment = p
-						found = true
-						break
-					}
+		for i := range e.eventLog {
+			p := &e.eventLog[i]
+			if p.Type == PAYMENT && p.Status == "PENDING" {
+				if p.Sender == ev.Recipient && p.Recipient == ev.Sender && p.Amount == ev.Amount {
+					originalPayment = p
+					found = true
+					break
 				}
 			}
+		}
 
-			if !found {
-				return errors.New("nessun pagamento PENDING trovato corrispondente a questo regolamento")
-			}
+		if !found {
+			return errors.New("nessun pagamento PENDING trovato corrispondente a questo regolamento")
+		}
 
-			// 2. Sblocca i fondi dal mittente originale (Marco)
-			e.reserved[originalPayment.Sender] -= ev.Amount
+		e.reserved[originalPayment.Sender] -= ev.Amount
+		e.balances[originalPayment.Recipient] += ev.Amount
 
-			// 3. Accreditare i fondi al destinatario (Alice)
-			e.balances[originalPayment.Recipient] += ev.Amount
+		originalPayment.Status = "SETTLED"
+		if err := e.store.AppendEvent(*originalPayment); err != nil {
+			return fmt.Errorf("errore salvataggio stato SETTLED pagamento originale: %v", err)
+		}
 
-			// 4. Aggiorna lo stato del pagamento originale e salvalo nel database
-			originalPayment.Status = "SETTLED"
-			if err := e.store.AppendEvent(*originalPayment); err != nil {
-				return fmt.Errorf("errore salvataggio stato SETTLED pagamento originale: %v", err)
-			}
+		ev.Status = "SETTLED"
+		fmt.Printf("✅ SETTLE: Trasferiti %d Philia da %s a %s completato con successo.\n",
+			ev.Amount, originalPayment.Sender[:8], originalPayment.Recipient[:8])
 
-			// 5. Aggiorna lo stato dell'evento SETTLE stesso
-			ev.Status = "SETTLED"
-			fmt.Printf("✅ SETTLE: Trasferiti %d Philia da %s a %s completato con successo.\n",
-				ev.Amount, originalPayment.Sender[:8], originalPayment.Recipient[:8])
 	case ROOM_CREATE:
 		var room Room
 		if err := json.Unmarshal([]byte(ev.Memo), &room); err != nil {
@@ -445,21 +420,13 @@ func (e *Engine) applyEventInternal(ev Event) error {
 		if err := json.Unmarshal([]byte(ev.Memo), &ack); err != nil {
 			return fmt.Errorf("dati MESSAGE_ACK non validi: %v", err)
 		}
-
-		// Verifica la firma dell'ACK contenuta nel memo
 		if err := verifyACKSignature(ack); err != nil {
 			return fmt.Errorf("ricevuta ACK non valida: %w", err)
 		}
-
-		// Registra l'ACK nella mappa dell'Engine
 		e.ackReceipts[ack.OriginalMsgID] = append(e.ackReceipts[ack.OriginalMsgID], ev)
-
-		// Premia la correttezza del destinatario con +1 di reputazione
 		e.reputation[ev.Sender] += 1
 		ev.Status = "CONFIRMED"
-
-		fmt.Printf("📜 ACK CERTIFICATO registrato per messaggio %s da %s\n",
-			ack.OriginalMsgID[:8], ev.Sender[:8])
+		fmt.Printf("📜 ACK CERTIFICATO registrato per messaggio %s da %s\n", ack.OriginalMsgID[:8], ev.Sender[:8])
 
 	case AGREEMENT:
 		e.agreements[ev.Recipient] = append(e.agreements[ev.Recipient], ev)
@@ -471,6 +438,9 @@ func (e *Engine) applyEventInternal(ev Event) error {
 		if err := json.Unmarshal([]byte(ev.Memo), &escrow); err != nil {
 			return fmt.Errorf("dati escrow non validi: %v", err)
 		}
+		if ev.Sender != escrow.Buyer {
+			return errors.New("violazione sicurezza: il mittente dell'evento deve coincidere con l'acquirente (Buyer) dell'escrow")
+		}
 		available := e.balances[ev.Sender] - e.reserved[ev.Sender]
 		if available < escrow.Amount {
 			return errors.New("fondi insufficienti per escrow")
@@ -480,8 +450,7 @@ func (e *Engine) applyEventInternal(ev Event) error {
 		escrow.Signatures = make(map[string]string)
 		e.escrows[escrow.ID] = &escrow
 		ev.Status = "PENDING"
-		fmt.Printf("🔒 ESCROW creato: %s | Importo: %d | Richieste: %d firme\n",
-			escrow.ID[:8], escrow.Amount, escrow.RequiredSigs)
+		fmt.Printf("🔒 ESCROW creato: %s | Importo: %d | Richieste: %d firme\n", escrow.ID[:8], escrow.Amount, escrow.RequiredSigs)
 
 	case ESCROW_RELEASE:
 		var release struct {
@@ -497,19 +466,19 @@ func (e *Engine) applyEventInternal(ev Event) error {
 		if escrow.Status != "LOCKED" && escrow.Status != "DISPUTED" {
 			return fmt.Errorf("escrow non in stato valido: %s", escrow.Status)
 		}
+		if ev.Sender != escrow.Buyer && ev.Sender != escrow.Seller {
+			return errors.New("violazione sicurezza: solo Buyer o Seller possono firmare il rilascio")
+		}
 		escrow.Signatures[ev.Sender] = ev.Signature
-		fmt.Printf("✍️ Firma ESCROW %s da %s (%d/%d)\n",
-			escrow.ID[:8], ev.Sender[:8], len(escrow.Signatures), escrow.RequiredSigs)
+		fmt.Printf("✍️ Firma ESCROW %s da %s (%d/%d)\n", escrow.ID[:8], ev.Sender[:8], len(escrow.Signatures), escrow.RequiredSigs)
 
 		if len(escrow.Signatures) >= escrow.RequiredSigs {
 			e.reserved[escrow.Buyer] -= escrow.Amount
 			e.balances[escrow.Buyer] -= escrow.Amount
 			e.balances[escrow.Seller] += escrow.Amount
 			escrow.Status = "RELEASED"
-			
 			ev.Status = "SETTLED"
-			fmt.Printf("✅ ESCROW %s RILASCIATO: %d Philia a %s\n",
-				escrow.ID[:8], escrow.Amount, escrow.Seller[:8])
+			fmt.Printf("✅ ESCROW %s RILASCIATO: %d Philia a %s\n", escrow.ID[:8], escrow.Amount, escrow.Seller[:8])
 		}
 
 	case ESCROW_DISPUTE:
@@ -529,24 +498,15 @@ func (e *Engine) applyEventInternal(ev Event) error {
 		ev.Status = "PENDING"
 		fmt.Printf("⚠️ DISPUTA aperta su ESCROW %s: %s\n", escrow.ID[:8], dispute.Description)
 
-	case INVITE:
-		// Brucia la fee di invito dal saldo del mittente
-		if e.balances[ev.Sender] >= ev.Amount {
-			e.balances[ev.Sender] -= ev.Amount
-			fmt.Printf("🔥 INVITO: bruciati %d Philia da %s\n", ev.Amount, ev.Sender[:8])
-		} else {
-			return fmt.Errorf("saldo insufficiente per bruciare la fee di invito")
-		}
+	// NOTA: Il caso INVITE è stato rimosso da qui perché la logica economica (burn della fee) 
+	// è già gestita in modo completo e sicuro all'interno di ProcessEvent (punto 9).
 
 	default:
 		return fmt.Errorf("tipo evento sconosciuto: %s", ev.Type)
-
-	
 	}
 
 	return nil
 }
-
 // Helper interno per verificare la firma di un MessageACK
 func verifyACKSignature(ack MessageACK) error {
 	if ack.OriginalMsgID == "" {
@@ -585,56 +545,59 @@ func (e *Engine) resolveConflict(a, b Event) Event {
 	return b
 }
 
-func (e *Engine) checkDoubleSpend(ev Event) {
-	available := e.balances[ev.Sender] - e.reserved[ev.Sender]
+// --- GESTIONE CONFLITTI (CLO) ---
+func (e *Engine) checkDoubleSpend(ev Event) error {
+    available := e.balances[ev.Sender] - e.reserved[ev.Sender]
+    if available < ev.Amount {
+        return errors.New("fondi insufficienti per l'operazione")
+    }
 
-	if available >= ev.Amount {
-		return
-	}
+    // Cerchiamo CONFLITTI: stesso sender, stesso nonce, ma ID diverso
+    for i, oldEv := range e.eventLog {
+        if oldEv.Sender == ev.Sender && oldEv.Nonce == ev.Nonce && oldEv.ID != ev.ID {
+            
+            // Se l'evento vecchio è già risolto, lo ignoriamo
+            if oldEv.Status == "SETTLED" || oldEv.Status == "EXPIRED" || oldEv.Status == "INVALID" {
+                continue
+            }
 
-	for _, oldEv := range e.eventLog {
-		if oldEv.Type != PAYMENT {
-			continue
-		}
-		if oldEv.Sender != ev.Sender {
-			continue
-		}
-		if oldEv.Status == "SETTLED" || oldEv.Status == "EXPIRED" || oldEv.Status == "INVALID" {
-			continue
-		}
-		if oldEv.ParentHash != ev.ParentHash && oldEv.ID != ev.ParentHash && ev.ID != oldEv.ParentHash {
-			winner := e.resolveConflict(ev, oldEv)
-			if winner.ID == ev.ID {
-				oldEv.Status = "INVALID"
-				e.reserved[oldEv.Sender] -= oldEv.Amount
-				fmt.Printf("⚔️ CLO: vince nuovo evento %s (nonce %d), invalidato %s\n",
-					ev.ID[:8], ev.Nonce, oldEv.ID[:8])
-			} else {
-				ev.Status = "INVALID"
-				fmt.Printf("⚔️ CLO: vince evento esistente %s (nonce %d), rigettato %s\n",
-					oldEv.ID[:8], oldEv.Nonce, ev.ID[:8])
-				return
-			}
-		}
-	}
+            // C'è un conflitto! Risolviamolo.
+            winner := e.resolveConflict(ev, oldEv)
+            
+            if winner.ID == ev.ID {
+                // Il nuovo evento vince. Invalidiamo il vecchio e liberiamo i suoi fondi.
+                e.eventLog[i].Status = "INVALID"
+                e.reserved[oldEv.Sender] -= oldEv.Amount
+                fmt.Printf("⚔️ CLO: vince nuovo evento %s, invalidato %s\n", ev.ID[:8], oldEv.ID[:8])
+            } else {
+                // Il vecchio evento vince. Rifiutiamo il nuovo.
+                ev.Status = "INVALID"
+                fmt.Printf("⚔️ CLO: vince evento esistente %s, rigettato %s\n", oldEv.ID[:8], ev.ID[:8])
+                return errors.New("evento rigettato dal CLO: ne esiste uno vincente con lo stesso nonce")
+            }
+        }
+    }
+    return nil
 }
 
 // --- ANTI-REPLAY ---
 
-func (e *Engine) validateNonce(ev Event) error {
-	lastSeen := e.nonces[ev.Sender]
-	if ev.Nonce <= lastSeen {
-		return fmt.Errorf("REPLAY ATTACK: nonce %d già usato (ultimo visto: %d)", ev.Nonce, lastSeen)
-	}
-	
-	// Opzionale ma consigliato: impedisce salti di nonce troppo ampi (anti-spam)
-	if ev.Nonce > lastSeen+10 { 
-		return fmt.Errorf("NONCE GAP: atteso circa %d, ricevuto %d", lastSeen+1, ev.Nonce)
-	}
-	
-	// 🔥 FIX CRUCIALE: NON aggiorniamo e.nonces qui. 
-	// Lo faremo solo in applyEventInternal, quando l'evento è davvero applicato.
-	return nil
+// --- VALIDAZIONE NONCE (Permissiva per il DAG) ---
+func (e *Engine) validateNonceBasic(ev Event) error {
+    // 1. Il nonce deve essere positivo
+    if ev.Nonce <= 0 {
+        return fmt.Errorf("NONCE INVALIDO: deve essere > 0")
+    }
+    
+    // 2. Controllo anti-spam estremo, ma con margine ampio per recovery/backup
+    lastSeen := e.nonces[ev.Sender]
+    if ev.Nonce > lastSeen + 1000 { 
+        return fmt.Errorf("NONCE GAP ESTREMO: atteso circa %d, ricevuto %d", lastSeen, ev.Nonce)
+    }
+    
+    // NOTA: NON restituiamo errore se ev.Nonce <= lastSeen.
+    // Lasciamo che checkDoubleSpend gestisca il potenziale conflitto.
+    return nil
 }
 
 // --- TTL & SCADENZA ---
@@ -742,8 +705,7 @@ func (e *Engine) PerformPeriodicChecks() {
 	// Controlla pagamenti scaduti (funzione esistente)
 	e.CheckExpiredPayments()
 	
-	// Controlla pagamenti bloccati (nuovo
-           e.CheckExpiredPayments()	
+		
 	// Controlla CANCEL scaduti (nuovo)
 	e.CheckExpiredCancels()
 	
@@ -1110,7 +1072,7 @@ func (e *Engine) processBatch(events []Event) {
 			continue
 		}
 
-		if err := e.validateNonce(ev); err != nil {
+		if err := e.validateNonceBasic(ev); err != nil {
 			continue
 		}
 
