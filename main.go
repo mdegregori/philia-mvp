@@ -122,7 +122,25 @@ defer store.Close()
 		fmt.Printf("Errore avvio P2P: %v\n", err)
 		return
 	}
-	defer p2pNode.Host.Close()
+		defer p2pNode.Host.Close()
+
+	// 🔄 BACKGROUND SYNC (KISS): Sincronizzazione automatica silenziosa ogni 15 secondi
+	go func() {
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			// Ottiene tutti i peer attualmente connessi
+			peers := p2pNode.Host.Network().Peers()
+			for _, p := range peers {
+				peerInfo := p2pNode.Host.Peerstore().PeerInfo(p)
+				if len(peerInfo.Addrs) > 0 {
+					// Esegue il sync in background. 
+					// Il prefisso "_" ignora gli errori per non inquinare la CLI dell'utente.
+					  _ = p2pNode.SyncWith(context.Background(), peerInfo, true)
+				}
+			}
+		}
+	}()
 
 	scanner := bufio.NewScanner(os.Stdin)
 
@@ -801,7 +819,7 @@ defer store.Close()
 				continue
 			}
 
-			if err := p2pNode.SyncWith(context.Background(), peerInfo); err != nil {
+			if err := p2pNode.SyncWith(context.Background(), peerInfo, false); err != nil {
 				fmt.Printf("Sincronizzazione fallita: %v\n", err)
 			}
 

@@ -101,19 +101,21 @@ func (n *P2PNode) handleSyncStream(s network.Stream) {
 		return
 	}
 
-	fmt.Printf("🔄 Ricevuti %d eventi dal peer. Elaborazione...\n", len(peerLog))
+	//fmt.Printf("🔄 Ricevuti %d eventi dal peer. Elaborazione...\n", len(peerLog))
 	n.processBatch(peerLog)
 
 	myLog := n.Engine.GetEventLog()
 	if err := json.NewEncoder(s).Encode(myLog); err != nil {
 		fmt.Printf("⚠️ Errore invio sync: %v\n", err)
 	} else {
-		fmt.Printf("✅ Inviati %d eventi al peer come risposta.\n", len(myLog))
+		//fmt.Printf("✅ Inviati %d eventi al peer come risposta.\n", len(myLog))
 	}
 }
 
-func (n *P2PNode) SyncWith(ctx context.Context, targetPeer peer.AddrInfo) error {
-	fmt.Printf("🔄 Avvio sincronizzazione con %s...\n", targetPeer.ID)
+func (n *P2PNode) SyncWith(ctx context.Context, targetPeer peer.AddrInfo, silent bool) error {
+	if !silent {
+		fmt.Printf("🔄 Avvio sincronizzazione con %s...\n", targetPeer.ID)
+	}
 	if err := n.Host.Connect(ctx, targetPeer); err != nil {
 		return fmt.Errorf("connessione fallita: %w", err)
 	}
@@ -134,13 +136,16 @@ func (n *P2PNode) SyncWith(ctx context.Context, targetPeer peer.AddrInfo) error 
 		return fmt.Errorf("ricezione log fallita: %w", err)
 	}
 
-	fmt.Printf("📥 Ricevuti %d eventi dal peer. Elaborazione...\n", len(peerLog))
+	if !silent {
+		//fmt.Printf("📥 Ricevuti %d eventi dal peer. Elaborazione...\n", len(peerLog))
+	}
 	n.processBatch(peerLog)
 
-	fmt.Println("✅ Sincronizzazione completata con successo.")
+	if !silent {
+		fmt.Println("✅ Sincronizzazione completata con successo.")
+	}
 	return nil
 }
-
 func topologicalSort(events []Event) []Event {
 	eventMap := make(map[string]Event)
 	for _, ev := range events {
